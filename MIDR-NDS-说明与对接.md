@@ -189,7 +189,6 @@ cd frr
 
 <img width="1778" height="571" alt="image" src="https://github.com/user-attachments/assets/7e448bb7-88f0-439d-a41a-6423d66c85e6" />
 
-
 - 其他的命令有的是早期设置的，有的没验证了，如果有问题请通知下
 
 ### 1.5 查看日志
@@ -427,7 +426,30 @@ sequenceDiagram
 
 ## §6 实验拓扑与跑实验
 
-### 6.1 命名与参数规范（拓扑相关）
+### 6.1实验
+
+```bash
+#假设已经执行了destroy & deploy & cp & restart
+
+###############
+#E-1 查看新节点加入流程
+###############
+#窗口1
+docker exec -it clab-midr-join-newnode vtysh		# 打开调试看大流程：
+debug bgp midr 										#vtysh中
+terminal monitor
+
+#窗口2
+docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"   #给newnode设置引导节点，然后观察窗口1会看到加入过程，几乎是瞬时的
+
+docker exec -it clab-midr-join-newnode vtysh -c "show midr join"      		#查看加入流程进度，需要提前设置引导节点
+docker exec -it clab-midr-join-newnode vtysh -c "show midr nodes"			#查看认识的其他节点，含非邻居
+docker exec -it clab-midr-join-g1a    vtysh -c "show midr neighbors"		#查看邻居，这条命令的相关说明见 “1.4 部分命令说明”
+```
+
+- [1.4 部分命令说明](# 1.4 部分命令说明)
+
+### 6.2 命名与参数规范（拓扑相关）
 
 ```
 containerlab/
@@ -503,7 +525,7 @@ containerlab/
 - `g1a`：`ip route 10.99.0.99/32 10.0.9.2` —— 反向回到 newnode 的 loopback。
 - 为什么需要，见 [6.4 引导节点为什么要配静态路由](# 6.4 引导节点为什么要配静态路由)
 
-### 6.2 两套拓扑
+### 6.3 两套拓扑
 
 **3 节点** `topo.clab.yaml`（BGP-LS 基础验证）：
 
@@ -551,7 +573,7 @@ graph TD
     class NEW new;
 ```
 
-### 6.3 命令含义（以 `newnode` 与 `g1a` 为例）
+### 6.4 命令含义（以 `newnode` 与 `g1a` 为例）
 
 **`newnode`（`configs-midr/newnode/frr.conf`）**——一个待加入的新节点：
 
@@ -609,29 +631,12 @@ ip route 10.99.0.99/32 10.0.9.2  # 到 newnode loopback 的静态路由，下一
 !
 ```
 
-### 6.4 引导节点为什么要配静态路由
+### 6.5 引导节点为什么要配静态路由
 
 新节点要加入，得先能**到达各节点的 loopback（transport-address）**去建 eBGP / UDP 探测；但 loopback 的可达性正常是靠 BGP 学来的，而 BGP 会话又还没建。所以在引导链路上**预置静态路由**把这个环打开：
 
 - `newnode`：`ip route 10.99.0.0/24 10.0.9.1` —— 让它在建任何会话前就能经 g1a 触达整个 loopback 网段。
 - `g1a`：`ip route 10.99.0.99/32 10.0.9.2` —— 反向，让引导节点能回到 newnode 的 loopback。
-
-### 6.5 完整跑一遍
-
-```bash
-clab deploy -t containerlab/midr-join.clab.yaml
-docker exec -it clab-midr-join-newnode vtysh -c "show midr nodes"     # 看是否学到 9 个群节点
-docker exec -it clab-midr-join-newnode vtysh -c "show midr join"      # 看加入流程进度，需要提前设置引导节点
-docker exec -it clab-midr-join-g1a    vtysh -c "show midr neighbors"
-
-
-# 打开调试看大流程：
-docker exec -it clab-midr-join-newnode vtysh
-
-#vtysh中
-debug bgp midr 
-terminal monitor
-```
 
 ---
 
