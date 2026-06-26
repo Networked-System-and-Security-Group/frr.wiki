@@ -169,7 +169,7 @@ cd frr
 | 命令 | 作用 |
 |------|------|
 | `show midr nodes` | 看本节点学到的所有 MIDR 节点（router-id / group-id / 能力 / transport / last-seen） |
-| `show midr neighbors` | 列所有激活了 BGP-LS 的 peer，显示上存在些问题，但不影响使用吗，也不是错误，详见[1.4 部分命令说明](#1.4 部分命令说明) |
+| `show midr neighbors` | 列所有激活了 BGP-LS 的 peer，显示上存在些问题，但不影响使用吗，也不是错误，详见[1.4 部分命令说明](#14-部分命令说明) |
 | `show midr join` | 看新节点加入流程的进度/状态 |
 | `midr help [plain]` | MIDR 命令一览（默认彩色，`plain` 走纯文本） <br />需要先部署`docker exec -it clab-midr-join-newnode vtysh -c "midr help"` |
 | `debug bgp midr [discovery]` | 打开 MIDR 大流程 / 分层发现调试频道 |
@@ -179,7 +179,7 @@ cd frr
 
 ### 1.4 部分命令说明
 
-- 下述是 `watch -n 1 "docker exec clab-midr-join-g1a vtysh -c 'show midr neighbors'"`的结果，用于定时查看neighbors，按照 [6.2 两套拓扑](#6.2 两套拓扑)的内容，本应是只有三个邻居——g1b(65012)，g2a(65021)，g3a(65031)，也就是前三条，但多了几条——g1b(65012)，g1c(65013)，newnode(65099)，即后三条
+- 下述是 `watch -n 1 "docker exec clab-midr-join-g1a vtysh -c 'show midr neighbors'"`的结果，用于定时查看neighbors，按照 [6.3 两套拓扑](#63-两套拓扑)的内容，本应是只有三个邻居——g1b(65012)，g2a(65021)，g3a(65031)，也就是前三条，但多了几条——g1b(65012)，g1c(65013)，newnode(65099)，即后三条
   - newnode是正常的：我把newnode的引导节点设置为了g1a，newnode会加入群1然后和群成员建连
     - 注意：现在我把newnode的frr.conf中的引导节点那栏注释了，若想手动体验设置引导节点，可执行下述命令，亦或是解除注释
     - `docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"`
@@ -447,7 +447,7 @@ docker exec -it clab-midr-join-newnode vtysh -c "show midr nodes"			#查看认�
 docker exec -it clab-midr-join-g1a    vtysh -c "show midr neighbors"		#查看邻居，这条命令的相关说明见 “1.4 部分命令说明”
 ```
 
-- [1.4 部分命令说明](# 1.4 部分命令说明)
+- [1.4 部分命令说明](#14-部分命令说明)
 
 ### 6.2 命名与参数规范（拓扑相关）
 
@@ -523,7 +523,7 @@ containerlab/
 
 - `newnode`：`ip route 10.99.0.0/24 10.0.9.1` —— 建任何会话前即可经 g1a 触达整个 loopback 网段。
 - `g1a`：`ip route 10.99.0.99/32 10.0.9.2` —— 反向回到 newnode 的 loopback。
-- 为什么需要，见 [6.4 引导节点为什么要配静态路由](# 6.4 引导节点为什么要配静态路由)
+- 为什么需要，见 [6.5 引导节点为什么要配静态路由](#65-引导节点为什么要配静态路由)
 
 ### 6.3 两套拓扑
 
