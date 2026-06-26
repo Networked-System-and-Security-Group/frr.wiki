@@ -187,7 +187,8 @@ cd frr
   - g1b：这个是显示上的问题，后续需要改动
     - 原因：我没有做好接口地址和transport-address（10.99.x.x的那个）的区分
 
-![image-20260626152507126](./MIDR说明与对接v1.assets/image-20260626152507126.png)
+<img width="1778" height="571" alt="image" src="https://github.com/user-attachments/assets/7e448bb7-88f0-439d-a41a-6423d66c85e6" />
+
 
 - 其他的命令有的是早期设置的，有的没验证了，如果有问题请通知下
 
