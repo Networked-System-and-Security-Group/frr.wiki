@@ -2,7 +2,7 @@
 
 分支 `feat/jyf-group1-group2-integrated` = 第一组（邻居发现）+ 第二组（链路状态传播）合在一起的可运行版本。两组是同一个 bgpd 进程里的函数调用，不走 IPC，必须编成同一个二进制才跑得起来。基线是第二组的 `c344e40ba1`。
 
-> ⚠ **先说最要紧的：别做退网（`midr shutdown`）相关的实验，会让 bgpd 崩掉。** 详见第 8 节。
+> ⚠ **先说最要紧的：别做退网（`midr shutdown`）相关的实验，会让 bgpd 崩掉。** 详见第 9 节。
 
 ## 1. 两组怎么分工
 
@@ -87,6 +87,19 @@ make -j$(nproc)
 
 ## 4. 部署到容器
 
+### 4.0 先把台子建起来
+
+拓扑和 15 个节点的 conf 都在分支里：
+
+```bash
+cd midr-test/backbone-lab
+sudo clab deploy -t midr-backbone.clab.yaml     # 首次；重建用 sudo clab destroy -t ... 再 deploy
+```
+
+`clab.yaml` 里 bind 的是相对路径，所以**整个 `backbone-lab/` 目录拷到哪都能用**，不必放在固定位置。改拓扑的话，节点 conf 可以用同目录的 `gen-backbone-configs.py` 重新生成。
+
+台子起来之后容器名是 `clab-midr-backbone-<节点>`（判据脚本认的就是这个前缀）。**接着往下走 4.1**——容器里自带的是镜像版 FRR，要换成自己编的。
+
 ### 4.1 必须换整套，不能只换 bgpd
 
 镜像自带的 `libfrr` 是旧的，新 bgpd 引用了它没有的符号，直接起不来；而只换 libfrr 又轮到镜像自带的 zebra 起不来（它要 22 个 `frrscript_*` 符号，宿主编译没开 Lua）。**解法是整套换成自己编的产物，不混用**：
@@ -168,13 +181,81 @@ $V "show midr topology links"  # 第二组视图里的链路（含 rtt / loss）
 
 **健康的三个信号**：`show midr self` 群号非 0；`show midr neighbors` 里同群的边都是 Established；`show midr group2` 里 `回调注册: 已注册` 且 node 的 `pending=0`。
 
-## 6. 判据脚本
+## 6. 看日志
+
+### 6.1 日志在哪
+
+两个地方看的是同一份（bind mount）：
+
+```bash
+# 宿主上直接看（推荐，不用进容器）
+tail -f midr-test/backbone-lab/logs-backbone/m1a/frr.log
+# 容器里
+docker exec clab-midr-backbone-m1a tail -f /etc/frr/logs/frr.log
+```
+
+⚠ **日志是 append 的**，容器重启不会清。实验前先清，否则上一轮的记录会被当成这一轮的（实测出现过 bgpd 根本没起来、判据却报通过）：
+
+```bash
+docker exec clab-midr-backbone-m1a sh -c "> /etc/frr/logs/frr.log"
+```
+
+不想清的话就先记基线行号，之后只看新增的部分：
+
+```bash
+BASE=$(docker exec clab-midr-backbone-m1a sh -c "wc -l < /etc/frr/logs/frr.log")
+# …做实验…
+docker exec clab-midr-backbone-m1a sh -c "awk 'NR>$BASE' /etc/frr/logs/frr.log"
+```
+
+### 6.2 debug 日志要手动开，而且重启就没
+
+`info` / `warn` / `error` 三档一直都输出；**`debug` 档要开频道，且进程一重启就失效**（不写进 conf），每轮实验都得重开：
+
+```bash
+docker exec clab-midr-backbone-m1a vtysh -c "configure terminal" \
+  -c "log file /etc/frr/logs/frr.log debugging" \
+  -c "debug bgp midr" -c "debug bgp midr discovery"
+```
+
+两个频道分工：`debug bgp midr` 是通用（节点表增删、被过滤的请求）；`debug bgp midr discovery` 单管入网流程（要名单、挑代表、建连），一次 join 几十条，排查入网卡住时开它。
+
+⚠ **一条写错会静默吞掉后面所有命令**：`vtysh -c A -c B -c C` 里 B 若是未知命令，vtysh 报错中断而 **C 不执行、且提示不明显**。开完查一眼：`vtysh -c "show running-config" | grep ^debug`。
+
+### 6.3 怎么 grep
+
+MIDR 的日志都带中文前缀，按前缀捞即可：
+
+| 想看什么 | grep 什么 |
+|---|---|
+| 这个节点入网的全过程 | `grep -E "MIDR 加入\|MIDR ctrl\|REP_LIST\|MEMBER_LIST"` |
+| 某条边为什么建、为什么拆 | `grep "MIDR 台账"`（每条都写明原因：SAME_GROUP / ATTACH / CL_ANCHOR / MANUAL…） |
+| 和第二组的交互 | `grep -E "MIDR facts\|MIDR 远端视图"`（前者是我方上报，后者是对方回调） |
+| 探测与链路质量 | `grep "MIDR PM"`（I-1 起探 / I-2 停探 / I-5 指标回灌） |
+| 分群决策 | `grep "MIDR CL"` |
+| 出问题时先看这个 | `grep -E "MIDR.*(失败\|错误\|拒\|丢弃\|抑制)"` |
+
+⚠ **PM 的日志会淹掉一切**——它每秒对每个邻居打两条（`PM: reply from` 和 `PM I-5:`）。看别的东西时先滤掉：
+
+```bash
+grep -vE "PM: reply|PM I-5" frr.log | grep MIDR
+```
+
+举个实际的例子，看一条会话断了之后发生了什么：
+
+```bash
+grep -vE "PM: reply|PM I-5" logs-backbone/m1a/frr.log | grep -E "10.99.0.113|10.0.0.113"
+```
+
+会依次看到台账起计时 → 拆边清账 → 销账 → 停探 → 撤销上报 → 通知分群模块，一条链下来就知道清干净没有。
+
+## 7. 判据脚本
 
 脚本在 `midr-test/` 下。**先看清依赖再决定怎么用**：
 
 - **依赖**：只要 bash + `docker exec`，没有别的。
 - **但它写死了这个台子**：容器名前缀 `clab-midr-backbone-*`、15 个节点各自的角色和地址（比如认定 z1 是新节点、r1 是群 1 代表）。**换个环境直接跑会失败**。
-- **没有这套台子的两条路**：① 用分支里的 `containerlab/midr-backbone.clab.yaml` + `configs-backbone/` 起一套（拓扑和 conf 都在仓库里）；② 只读脚本、照它的判据在自己环境里手动核——每条判据都会打印"验的是什么"，照着核即可。
+- **没有这套台子的两条路**：① 照 4.0 起一套（拓扑和 conf 都在 `midr-test/backbone-lab/`）；② 只读脚本、照它的判据在自己环境里手动核——每条判据都会打印"验的是什么"，照着核即可。
 - **跑之前台子必须已冷启动并收敛**，否则判据会因为"场景没造出来"而误报。
 
 | 脚本 | 验什么 | 期望 |
@@ -187,7 +268,7 @@ $V "show midr topology links"  # 第二组视图里的链路（含 rtt / loss）
 
 `midr-test/cl-test/` 和 `pm-test/` 是更早的 netns 测试（星形两跳拓扑），**合栈之后没有再跑过**，结果不可参考。
 
-## 7. 做对照实验的规矩
+## 8. 做对照实验的规矩
 
 换代码前后要比结果时：
 
@@ -196,7 +277,7 @@ $V "show midr topology links"  # 第二组视图里的链路（含 rtt / loss）
 - **日志是 append 的，实验前必清**。否则上一轮的记录会匹配上判据造成假阳性（实测出现过 bgpd 根本没起来、判据却报通过）。
 - **判据要认机制不认结果**。某个状态"对了"老代码也可能凑出来，得连"是谁干的"那条日志一起认。
 
-## 8. 别碰的七件
+## 9. 别碰的七件
 
 | # | 别碰 | 后果 / 现象 |
 |---|---|---|
