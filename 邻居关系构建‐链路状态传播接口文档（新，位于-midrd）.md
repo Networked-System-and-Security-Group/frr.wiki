@@ -10,36 +10,15 @@
   -> 第二组 owned / canonical / flood / LSDB / TED / SPF
 ```
 
-已交付的 topology/SPF 接口实现提交为：
-
-```text
-7ea4038c4d midrd: expose native group integration APIs
-```
-
-Topology 调用方当前只包含：
+第一组调用以下公开头文件：
 
 ```c
 #include "midrd/midr-context.h"
 #include "midrd/midr-topology.h"
-```
-
-动态邻居接口实现后增加：
-
-```c
 #include "midrd/midr-peer.h"
 ```
 
 接口复用 FRR 通用 `struct ipaddr` 和 `ifindex_t`，不使用 `struct bgp`、`struct peer`、BGP Router-ID、AFI/SAFI、BGP FSM、BGP RIB 或 selected path。MIDR `node_id` 是独立的非零 32 位节点标识，由 `midrd` 配置和持有。
-
-当前交付状态必须区分如下：
-
-| 接口范围 | 状态 | 代码基线 |
-| --- | --- | --- |
-| Node/Membership、Link/NDS、measurement、snapshot/resync | 已实现并验证 | `7ea4038c4d` |
-| 原生 MIDR TCP listener、静态 `--peer`、Session FSM | 已在第二组内部实现并验证 | `30cb477c2f` 及后续提交 |
-| 第一组动态邻居 request/release、状态查询与通知 | 本文已冻结契约，代码待补 | F5.1 |
-
-在 F5.1 完成前，静态 `--peer` 可用于 containerlab 和独立运行验证，但不得据此声明第一组 discovery 已完成动态建邻接线。
 
 ## 2. 职责边界
 
@@ -238,12 +217,6 @@ Topology withdraw 与 Session release 是两个独立动作；没有 Link 并不
 静态 `--peer` 和第一组 discovery 是两个独立 intent 来源。相同 endpoint 可以合并到同一个 peer registry/Session；第一组 release 不得删除仍由静态配置持有的 intent。`midrd` shutdown 由第二组统一停止重连、执行 owned withdrawal、完成有界写出并销毁 transport，第一组不直接 stop/destroy transport。
 
 入站 TCP 连接只有在匹配静态或 discovery intent，并通过 HELLO node ID 校验后，才能成为正式 MIDR 邻居。匹配允许按远端地址关联已配置的 endpoint，以支持 simultaneous-open 时入站 socket 使用临时源端口；最终身份以 HELLO 的 node ID 为准。未匹配 intent 的任意入站连接不得参与洪泛、定时 HELLO/KEEPALIVE、peer node ID 映射或 snapshot/EOR。
-
-### 4.7 当前实现差距
-
-当前 `midr_transport` 已实现 TCP connect/accept、连接碰撞、HELLO/KEEPALIVE 承载、Hold Timer、自动重连、generation、partial I/O、背压以及 written/dropped completion，但 daemon peer registry 仍只由静态 `--peer` 填充。transport 能接受未配置的 inbound socket，而该连接不会完整进入 daemon 的 peer node ID、周期发送和洪泛遍历。
-
-F5.1 必须在公开 `midr_peer_session_*` 层同时维护 daemon peer registry 和 transport registry，不能把 `midr_transport_connect/disconnect()` 直接暴露给第一组。完成代码、定向测试和双栈动态建邻 smoke 前，本节属于冻结接口而非已交付实现。
 
 ## 5. 数据结构
 
