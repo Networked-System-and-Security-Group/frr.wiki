@@ -6,7 +6,8 @@
 
 ```text
 第一组 discovery / Membership / Link-NDS / measurement
-  -> midr_peer_session_*() / midr_topology_*()
+  -> midr_session_*() / midr_topology_*()
+  -> midrd 公共 Session 服务
   -> 第二组 owned / canonical / flood / LSDB / TED / SPF
 ```
 
@@ -15,7 +16,7 @@
 ```c
 #include "midrd/midr-context.h"
 #include "midrd/midr-topology.h"
-#include "midrd/midr-peer.h"
+#include "midrd/midr-session.h"
 ```
 
 接口复用 FRR 通用 `struct ipaddr` 和 `ifindex_t`，不使用 `struct bgp`、`struct peer`、BGP Router-ID、AFI/SAFI、BGP FSM、BGP RIB 或 selected path。MIDR `node_id` 是独立的非零 32 位节点标识，由 `midrd` 配置和持有。
@@ -25,7 +26,8 @@
 第一组负责：
 
 - 发现本节点及邻接关系；
-- 决定本机期望建立或释放哪些 MIDR 邻居，并提交邻居意图；
+- 决定本机期望建立或释放哪些 MIDR 邻居，直接调用公共 Session API；
+- 订阅 Session 状态，在 Established 后取得 HELLO 学到的远端 `node_id`；
 - 维护本节点 Membership；
 - 维护本节点发出的有向 Link；
 - 产生 RTT、loss、available bandwidth 和测量序号；
@@ -33,10 +35,15 @@
 - 提供当前本地事实表的完整一致 snapshot；
 - Provider 重启、版本丢失或状态异常时发起 resync。
 
+`midrd` 公共 Session 服务负责：
+
+- 接收第一组的 connect/disconnect 调用并维护统一 Session registry；
+- 负责 listener/connect/accept、HELLO、KEEPALIVE、Hold Timer、连接碰撞、自动重连和 Session generation；
+- 向第一组发布 DOWN、CONNECTING、ESTABLISHED 和 IDENTITY_MISMATCH 状态；
+- 向第二组发布 Established、业务 frame、closed 和发送完成事件。
+
 第二组负责：
 
-- 维护邻居 registry，并将第一组的邻居意图转换为实际 MIDR TCP Session；
-- 负责 listener/connect/accept、HELLO、KEEPALIVE、Hold Timer、连接碰撞、自动重连和 Session generation；
 - 校验本地 ownership、字段和值域；
 - 对增量和完整 snapshot 做原子事务提交；
 - 维护 version floor，拒绝旧版本和同版本冲突；
@@ -44,7 +51,7 @@
 - 负责 canonical、生命周期、scope、洪泛、LSDB、TED 和 SPF；
 - 失败时保留上一个完整一致视图。
 
-第一组不得直接调用 `midr_transport_*()`，不得直接操作第二组的 peer registry、owned、canonical、transport、LSDB、TED 或 SPF 私有结构，也不直接构造第二组 wire frame。
+第一组不得直接调用底层 `midr_transport_*()`，不得直接操作 Session registry、第二组的 owned、canonical、LSDB、TED 或 SPF 私有结构，也不直接构造 wire frame。
 
 ## 3. Runtime Context
 
@@ -62,53 +69,48 @@ struct midr_context *midr_context_get_default(void);
 
 ### 4.1 责任模型
 
-第一组负责建邻决策，第二组负责 Session 机制：
+第一组负责建邻决策并直接调用公共 Session API；公共 Session 服务负责连接与协议状态，第二组只在 Session Established 后处理链路状态同步：
 
 ```text
 第一组 discovery
-  -> request/release 本机期望邻居
-  -> 第二组 peer registry
+  -> midr_session_connect/disconnect()
+  -> midrd 公共 Session registry
   -> MIDR TCP connect/accept
-  -> HELLO 身份校验
+  -> HELLO 学习并绑定远端 node_id
   -> MIDR Session Established
-  -> snapshot/EOR、增量洪泛和自动重连
+  -> 第一组状态通知 + 第二组 snapshot/EOR、增量洪泛
 ```
 
-`request()` 只登记本机意图，不负责通知对端。v1 要求第一组通过自己的 discovery 机制使两端分别提交对称意图。TCP 只提供可靠有序字节流，MIDR 自己维护 HELLO、KEEPALIVE、Hold Timer、Session generation、snapshot/EOR、对象 sequence、withdraw 和 lifetime。
+`midr_session_connect()` 只登记本机意图，不负责通知对端。当前实现要求第一组通过自己的 discovery 机制使两端分别提交对称意图。TCP 只提供可靠有序字节流；公共 Session 服务维护 HELLO、KEEPALIVE、Hold Timer 和 Session generation，第二组维护 snapshot/EOR、对象 sequence、withdraw 和 lifetime。
 
 ### 4.2 公开结构与函数
 
-为尽量降低第一组从旧 `bgpd` 实现迁移的改动，保留旧函数名，替换已经失效的 BGP 参数：
+第一组直接使用以下公共接口，不经过第二组包装函数：
 
 ```c
-struct midr_peer_endpoint {
+struct midr_session_endpoint {
     struct ipaddr address;
     uint16_t port;       /* host byte order */
     uint32_t scope_id;   /* IPv6 link-local interface scope; otherwise 0 */
 };
 
-struct midr_peer_session_request_info {
-    struct midr_peer_endpoint remote;
-    uint32_t expected_node_id;
+enum midr_session_close_reason {
+    MIDR_SESSION_CLOSE_ADMIN = 0,
+    MIDR_SESSION_CLOSE_NODE_DOWN,
+    MIDR_SESSION_CLOSE_POLICY,
 };
 
-enum midr_peer_release_reason {
-    MIDR_PEER_RELEASE_ADMIN = 0,
-    MIDR_PEER_RELEASE_NODE_DOWN,
-    MIDR_PEER_RELEASE_POLICY,
-};
-
-int midr_peer_session_request(
+int midr_session_connect(
     struct midr_context *ctx,
-    const struct midr_peer_session_request_info *request);
+    const struct midr_session_endpoint *remote);
 
-int midr_peer_session_release(
+int midr_session_disconnect(
     struct midr_context *ctx,
-    const struct midr_peer_endpoint *remote,
-    enum midr_peer_release_reason reason);
+    const struct midr_session_endpoint *remote,
+    enum midr_session_close_reason reason);
 ```
 
-`address` 支持 IPv4 和 IPv6，`port` 必须非零。IPv6 link-local 地址必须提供有效 `scope_id`；IPv4 和非 link-local IPv6 的 `scope_id` 必须为零。第一组动态 discovery 提交的 `expected_node_id` 必须非零，并应与它用于 Link `remote_node_id` 的稳定标识一致。
+`address` 支持 IPv4 和 IPv6，`port` 必须非零。IPv6 link-local 地址必须提供有效 `scope_id`；IPv4 和非 link-local IPv6 的 `scope_id` 必须为零。建连参数不包含远端 `node_id`：公共 Session 服务从 HELLO 学习远端身份，第一组在 Established 状态通知中取得该值，再将同一值用于 Link `remote_node_id`。
 
 旧接口的以下字段不进入新接口：
 
@@ -121,83 +123,79 @@ int midr_peer_session_release(
 | `password` | 当前未实现，不得被静默忽略；后续认证另行扩展 transport 配置 |
 | `policy_tags` | 删除；邻居准入由第一组 discovery/policy 决定 |
 
-### 4.3 Request 与 Release 语义
+### 4.3 Connect 与 Disconnect 语义
 
-`midr_peer_session_request()` 的语义为：
+`midr_session_connect()` 的语义为：
 
 ```text
 不存在该 discovery intent：
-  创建 peer registry 条目，记录 endpoint 与 expected_node_id，开始连接。
+  创建 Session registry 条目，记录 endpoint，开始连接。
 
-已存在且 endpoint/node_id 相同：
+已存在相同 endpoint：
   幂等成功，不重复创建 Session，也不重置当前 generation。
-
-相同 endpoint 但 expected_node_id 冲突：
-  返回 -EEXIST，保留原意图和现有 Session。
 
 容量或参数非法：
   返回对应错误，不产生半个 registry 条目。
 ```
 
-返回 `0` 只表示期望邻居已经登记且连接流程已启动，不表示 Session 已经 Established。远端暂时不可达不要求第一组周期重试；第二组保持 desired intent 并按 transport 策略自动重连。
+返回 `0` 只表示期望邻居已经登记且连接流程已启动，不表示 Session 已经 Established。远端暂时不可达不要求第一组周期重试；公共 Session 服务保持 desired intent 并按 transport 策略自动重连。
 
-`midr_peer_session_release()` 只撤销第一组 discovery 来源的本机意图。重复 release 和释放已经不存在的 discovery intent 均幂等返回 `0`。若同一 endpoint 仍由静态配置需要，实际 Session 保留；否则停止重连并关闭连接。Release 不隐式撤销第一组提交的 Membership 或 Link，也不直接删除 canonical、LSDB 或 TED 对象。
+`midr_session_disconnect()` 只撤销第一组 discovery 来源的本机意图。重复 disconnect 和撤销已经不存在的 discovery intent 均幂等返回 `0`。若同一 endpoint 仍由静态配置需要，实际 Session 保留；否则停止重连并关闭连接。Disconnect 不隐式撤销第一组提交的 Membership 或 Link，也不直接删除 canonical、LSDB 或 TED 对象。
 
 ### 4.4 HELLO 身份与状态通知
 
-TCP connect/accept 完成不等于 MIDR Session Established。第二组必须先发送并校验 MIDR HELLO；只有 HELLO 中的远端 node ID 与 `expected_node_id` 相等后，Session 才进入 Established，随后才允许发送本机 snapshot/EOR 和普通洪泛对象。身份不匹配时关闭连接，不把该连接加入正式洪泛邻居集合，并通过状态接口报告错误。
+TCP connect/accept 完成不等于 MIDR Session Established。公共 Session 服务必须先交换 MIDR HELLO；首次有效 HELLO 将 endpoint 与非零远端 `node_id` 绑定，随后 Session 才进入 Established，第二组才发送本机 snapshot/EOR 和普通洪泛对象。后续重连若同一 endpoint 的 HELLO 身份发生变化，状态先报告 IDENTITY_MISMATCH，再关闭连接；该连接不得进入正式洪泛邻居集合。
 
 第一组通过只读状态接口观察结果，不接管 Session FSM：
 
 ```c
-enum midr_peer_session_state {
-    MIDR_PEER_SESSION_DOWN = 0,
-    MIDR_PEER_SESSION_CONNECTING,
-    MIDR_PEER_SESSION_ESTABLISHED,
-    MIDR_PEER_SESSION_IDENTITY_MISMATCH,
+enum midr_session_state {
+    MIDR_SESSION_DOWN = 0,
+    MIDR_SESSION_CONNECTING,
+    MIDR_SESSION_ESTABLISHED,
+    MIDR_SESSION_IDENTITY_MISMATCH,
 };
 
-struct midr_peer_session_status {
-    struct midr_peer_endpoint remote;
-    uint32_t expected_node_id;
+struct midr_session_status {
+    struct midr_session_endpoint remote;
     uint32_t remote_node_id;
-    enum midr_peer_session_state state;
+    enum midr_session_state state;
     uint64_t generation;
     int last_error;
 };
 
-struct midr_peer_session_observer {
+struct midr_session_observer_ops {
     void (*state_changed)(
         struct midr_context *ctx,
-        const struct midr_peer_session_status *status,
+        const struct midr_session_status *status,
         void *arg);
 };
 
-int midr_peer_session_status_get(
+int midr_session_status_get(
     struct midr_context *ctx,
-    const struct midr_peer_endpoint *remote,
-    struct midr_peer_session_status *status);
+    const struct midr_session_endpoint *remote,
+    struct midr_session_status *status);
 
-int midr_peer_session_observer_register(
+int midr_session_observer_register(
     struct midr_context *ctx,
-    const struct midr_peer_session_observer *observer,
+    const struct midr_session_observer_ops *ops,
     void *arg);
 
-void midr_peer_session_observer_unregister(struct midr_context *ctx);
+void midr_session_observer_unregister(struct midr_context *ctx);
 ```
 
-一个 context 只注册一个第一组 observer。状态回调在 `midrd` event thread 执行，参数只在回调期间有效。回调发生时内部状态已经提交；回调内可以查询状态，但不得同步调用 request/release 或 topology 写接口，需要变更时应投递新的 FRR event。
+一个 context 只注册一个第一组 observer。状态回调在 `midrd` event thread 执行，参数只在回调期间有效。回调发生时内部状态已经提交；回调内可以查询状态，但不得同步调用 connect/disconnect 或 topology 写接口，需要变更时应投递新的 FRR event。
 
-`generation` 由第二组分配，每次成功建立新的 MIDR Session 时递增。迟到的旧 generation frame、write completion 或 close 事件不得污染新 Session。第一组不得生成、保存或比较 generation 来驱动重连。
+`generation` 由公共 Session 服务分配，每次成功建立新的 MIDR Session 时递增。迟到的旧 generation frame、write completion 或 close 事件不得污染新 Session。第一组不得生成、保存或比较 generation 来驱动重连。
 
 ### 4.5 断连、重连与拓扑关系
 
-Session 非预期断开时，第二组负责：
+Session 非预期断开时，公共 Session 服务负责保留 desired intent 并自动重连；第二组负责：
 
 1. 丢弃该 Session 尚未提交的 snapshot staging 和发送完成状态；
 2. 清理该邻居的 advertisement/session 关系；
 3. 保留最后 committed canonical、LSDB、TED 和 SPF 旧一致视图；
-4. 只要 desired intent 仍存在，就自动重连并在新 generation 完成 HELLO、snapshot/EOR 和增量重同步；
+4. Session 重连并重新 Established 后，在新 generation 完成 snapshot/EOR 和增量重同步；
 5. 远端对象按现有 lifetime/floor 规则到期，不因一次 Session 闪断立即删除。
 
 第一组不得仅因 Session Down 就撤销仍然有效的本地 Membership 或 Link。只有 discovery、NDS、measurement 或 policy 已经判定本地事实失效时，才提交相应 topology withdraw。
@@ -207,14 +205,14 @@ Session 非预期断开时，第二组负责：
 ```text
 提交已经失效的本地 Link withdraw
 -> 确认 topology 接口返回 0
--> midr_peer_session_release()
+-> midr_session_disconnect()
 ```
 
-Topology withdraw 与 Session release 是两个独立动作；没有 Link 并不自动禁止控制面邻居，释放控制面邻居也不等同于 Link-State Object 撤销。
+Topology withdraw 与 Session disconnect 是两个独立动作；没有 Link 并不自动禁止控制面邻居，断开控制面邻居也不等同于 Link-State Object 撤销。
 
 ### 4.6 静态配置与入站连接
 
-静态 `--peer` 和第一组 discovery 是两个独立 intent 来源。相同 endpoint 可以合并到同一个 peer registry/Session；第一组 release 不得删除仍由静态配置持有的 intent。`midrd` shutdown 由第二组统一停止重连、执行 owned withdrawal、完成有界写出并销毁 transport，第一组不直接 stop/destroy transport。
+静态 `--peer` 和第一组 discovery 是两个独立 intent 来源。相同 endpoint 合并到同一个 Session registry；第一组 disconnect 不得删除仍由静态配置持有的 intent。`midrd` shutdown 统一停止重连、执行 owned withdrawal、完成有界写出并销毁 Session 服务，第一组不直接 stop/destroy 底层 transport。
 
 入站 TCP 连接只有在匹配静态或 discovery intent，并通过 HELLO node ID 校验后，才能成为正式 MIDR 邻居。匹配允许按远端地址关联已配置的 endpoint，以支持 simultaneous-open 时入站 socket 使用临时源端口；最终身份以 HELLO 的 node ID 为准。未匹配 intent 的任意入站连接不得参与洪泛、定时 HELLO/KEEPALIVE、peer node ID 映射或 snapshot/EOR。
 
@@ -399,7 +397,7 @@ Local Fact IPC 继续用于外部 Provider和测试，不是第一组迁入 `mid
 
 ## 10. 验收条件
 
-- 第一组只包含 `midr-context.h`、`midr-topology.h` 和所需 FRR 通用头，不包含 `bgpd` 私有头；
+- 第一组只包含 `midr-context.h`、`midr-topology.h`、`midr-session.h` 和所需 FRR 通用头，不包含 `bgpd` 私有头；
 - Node、IPv4 Link、IPv6 Link 的 upsert、withdraw 和 version 冲突行为正确；
 - Provider 重启后可以用低版本完整 snapshot 建立新 epoch；
 - snapshot 获取失败、非法对象、容量失败和提交失败均保留旧一致视图；
@@ -408,13 +406,13 @@ Local Fact IPC 继续用于外部 Provider和测试，不是第一组迁入 `mid
 
 动态邻居接口的追加验收条件为：
 
-- request/release 幂等，静态与 discovery intent 相互独立；
+- connect/disconnect 幂等，静态与 discovery intent 相互独立；
 - IPv4、IPv6 global 和 IPv6 link-local endpoint 校验正确；
-- request 返回成功不冒充 Established，状态查询和通知与实际 FSM 一致；
-- 未通过 HELLO node ID 校验的连接不发送 snapshot、不进入洪泛集合；
-- desired 邻居断连后自动重连，release 后不再重连；
+- connect 返回成功不冒充 Established，状态查询和通知与实际 FSM 一致；
+- HELLO 尚未完成或重连身份不匹配的连接不发送 snapshot、不进入洪泛集合；
+- desired 邻居断连后自动重连，disconnect 后不再重连；
 - simultaneous-open 只保留一条 Session，generation 单调且旧事件无副作用；
-- 任意 inbound socket 不能绕过 peer registry 成为正式邻居；
+- 任意 inbound socket 不能绕过 Session registry 成为正式邻居；
 - Session 闪断只清理该邻居的临时状态，旧 committed canonical/TED 保持一致；
 - 第一组不包含 `midr-transport.h`，不直接调用 `midr_transport_*()`；
 - 不启动 `bgpd` 时，第一组 discovery 可动态建立 IPv4/IPv6 MIDR Session 并完成 snapshot/EOR。
